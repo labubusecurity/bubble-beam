@@ -1,4 +1,5 @@
 # Bubble Beam
+<p align="center"><img src="assets/logo.png" alt="Bubble Beam logo" width="480"></p>
 
 Host-side virtual-controller proxy. Reads a real game controller via evdev,
 creates a virtual controller via `/dev/uinput`, and forwards events. The
