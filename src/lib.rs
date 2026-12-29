@@ -2,8 +2,8 @@
 //! that never carries the real device's identity.
 
 use evdev::{
-    AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, EventType, InputEvent, InputId, KeyCode,
-    MiscCode, PropType, RelativeAxisCode, SwitchCode, UinputAbsSetup,
+    uinput::VirtualDevice, AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, Device, EventType,
+    InputEvent, InputId, KeyCode, MiscCode, PropType, RelativeAxisCode, SwitchCode, UinputAbsSetup,
 };
 use serde::Deserialize;
 use std::{io, path::PathBuf};
@@ -270,6 +270,197 @@ pub fn virtual_id() -> InputId {
     InputId::new(BusType::BUS_VIRTUAL, 0, 0, 0)
 }
 
+/// Builds the pure candidate description for an enumerated device.
+pub fn candidate_info(path: PathBuf, dev: &Device) -> CandidateInfo {
+    let id = dev.input_id();
+    let has_btn = dev
+        .supported_keys()
+        .is_some_and(|k| k.contains(KeyCode::BTN_SOUTH));
+    let has_abs = dev
+        .supported_absolute_axes()
+        .is_some_and(|a| a.iter().next().is_some());
+    CandidateInfo {
+        name: dev.name().unwrap_or("").to_string(),
+        vid: id.vendor(),
+        pid: id.product(),
+        uniq: dev.unique_name().map(str::to_string),
+        path,
+        is_main: compute_is_main(has_btn, has_abs),
+    }
+}
+
+/// Clones the capabilities of a device into a descriptor.
+pub fn caps_from_device(dev: &Device) -> io::Result<CapsDesc> {
+    Ok(CapsDesc {
+        keys: dev
+            .supported_keys()
+            .map(|s| s.iter().collect())
+            .unwrap_or_default(),
+        abs: dev.get_absinfo()?.collect(),
+        rel: dev
+            .supported_relative_axes()
+            .map(|s| s.iter().collect())
+            .unwrap_or_default(),
+        sw: dev
+            .supported_switches()
+            .map(|s| s.iter().collect())
+            .unwrap_or_default(),
+        msc: dev
+            .misc_properties()
+            .map(|s| s.iter().collect())
+            .unwrap_or_default(),
+        props: dev.properties().iter().collect(),
+    })
+}
+
+/// Creates the virtual device from a capability descriptor.
+pub fn build_virtual(caps: &CapsDesc) -> io::Result<VirtualDevice> {
+    let mut b = VirtualDevice::builder()?
+        .name(VIRTUAL_NAME)
+        .input_id(virtual_id());
+    if !caps.keys.is_empty() {
+        b = b.with_keys(&caps.keys.iter().copied().collect::<AttributeSet<KeyCode>>())?;
+    }
+    for axis in &caps.abs {
+        b = b.with_absolute_axis(&abs_setup_of(axis))?;
+    }
+    if !caps.rel.is_empty() {
+        b = b.with_relative_axes(
+            &caps
+                .rel
+                .iter()
+                .copied()
+                .collect::<AttributeSet<RelativeAxisCode>>(),
+        )?;
+    }
+    if !caps.sw.is_empty() {
+        b = b.with_switches(
+            &caps
+                .sw
+                .iter()
+                .copied()
+                .collect::<AttributeSet<SwitchCode>>(),
+        )?;
+    }
+    if !caps.msc.is_empty() {
+        b = b.with_msc(&caps.msc.iter().copied().collect::<AttributeSet<MiscCode>>())?;
+    }
+    if !caps.props.is_empty() {
+        b = b.with_properties(
+            &caps
+                .props
+                .iter()
+                .copied()
+                .collect::<AttributeSet<PropType>>(),
+        )?;
+    }
+    b.build()
+}
+
+/// `Source` backed by a real evdev device.
+pub struct EvdevSource {
+    dev: Device,
+}
+impl Source for EvdevSource {
+    /// Fetches the next event batch from the real device.
+    fn next_batch(&mut self) -> io::Result<Vec<InputEvent>> {
+        Ok(self.dev.fetch_events()?.collect())
+    }
+}
+
+/// `Sink` backed by the virtual uinput device.
+pub struct UinputSink {
+    dev: VirtualDevice,
+}
+impl Sink for UinputSink {
+    /// Emits a batch to the virtual device (it appends SYN_REPORT itself).
+    fn emit(&mut self, events: &[InputEvent]) -> io::Result<()> {
+        self.dev.emit(events)
+    }
+}
+
+/// Enumerates all evdev devices as (path, device) pairs.
+pub fn discover() -> Vec<(PathBuf, Device)> {
+    evdev::enumerate().collect()
+}
+
+/// Implements `--list`: prints every matching candidate, never serials.
+pub fn list_candidates(args: &Args) -> i32 {
+    let entries = match entries_for(args) {
+        Ok(e) => e,
+        Err(e) => return fail(&e),
+    };
+    for (path, dev) in discover() {
+        let info = candidate_info(path, &dev);
+        if entries.iter().any(|e| matches_entry(&info, e)) {
+            println!("{}", format_candidate(&info));
+        }
+    }
+    0
+}
+
+/// Implements the proxy: select one device, build the virtual device, grab
+/// unless disabled, then pump until the source ends.
+pub fn proxy(args: &Args) -> i32 {
+    let entries = match entries_for(args) {
+        Ok(e) => e,
+        Err(e) => return fail(&e),
+    };
+    let mut devices = discover();
+    let infos: Vec<CandidateInfo> = devices
+        .iter()
+        .map(|(p, d)| candidate_info(p.clone(), d))
+        .collect();
+    let idx = match select_index(&infos, &entries) {
+        Ok(i) => i,
+        Err(e) => return fail(&e),
+    };
+    let (_, mut dev) = devices.swap_remove(idx);
+    let caps = match caps_from_device(&dev) {
+        Ok(c) => c,
+        Err(e) => return fail(&e.to_string()),
+    };
+    let virt = match build_virtual(&caps) {
+        Ok(v) => v,
+        Err(e) => return fail(&e.to_string()),
+    };
+    if args.grab {
+        if let Err(e) = dev.grab() {
+            return fail(&e.to_string());
+        }
+    }
+    println!("forwarding {} -> {VIRTUAL_NAME}", infos[idx].path.display());
+    match pump(&mut EvdevSource { dev }, &mut UinputSink { dev: virt }) {
+        Ok(()) => 0,
+        Err(e) => fail(&e.to_string()),
+    }
+}
+
+/// Prints an error to stderr and returns exit code 1.
+pub fn fail(msg: &str) -> i32 {
+    eprintln!("error: {msg}");
+    1
+}
+
+/// Program entry: parses arguments and dispatches. Returns the exit code:
+/// 0 on success or clean disconnect, 1 on runtime errors, 2 on bad arguments.
+pub fn run_cli(argv: Vec<String>) -> i32 {
+    let args = match parse_args(argv) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {e}\n{USAGE}");
+            return 2;
+        }
+    };
+    match args.action {
+        Action::Help => println!("{USAGE}"),
+        Action::Version => println!("bubblebeam {}", env!("CARGO_PKG_VERSION")),
+        Action::List => return list_candidates(&args),
+        Action::Run => return proxy(&args),
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,5 +620,40 @@ mod tests {
         let text = format_candidate(&cand("Wireless Controller", Some("secret-serial"), true));
         assert!(text.contains("054c:09cc") && !text.contains("secret-serial"));
         assert_eq!(CapsDesc::default().abs.len(), 0);
+    }
+
+    #[test]
+    fn args_and_cli() {
+        let p = |v: &[&str]| parse_args(v.iter().map(|s| s.to_string()));
+        assert_eq!(
+            p(&[]).unwrap(),
+            Args {
+                action: Action::Run,
+                config: None,
+                grab: true
+            }
+        );
+        assert_eq!(p(&["--help"]).unwrap().action, Action::Help);
+        assert_eq!(p(&["--version"]).unwrap().action, Action::Version);
+        assert_eq!(p(&["--list"]).unwrap().action, Action::List);
+        assert!(!p(&["--no-grab"]).unwrap().grab);
+        assert_eq!(
+            p(&["--config", "x.toml"]).unwrap().config,
+            Some(PathBuf::from("x.toml"))
+        );
+        assert_eq!(
+            p(&["--config=y.toml"]).unwrap().config,
+            Some(PathBuf::from("y.toml"))
+        );
+        assert!(p(&["--nope"]).is_err() && p(&["--config"]).is_err());
+        let c = |v: &[&str]| run_cli(v.iter().map(|s| s.to_string()).collect());
+        assert_eq!(
+            (c(&["--help"]), c(&["--version"]), c(&["--nope"])),
+            (0, 0, 2)
+        );
+        assert_eq!(c(&["--list", "--config", "/nonexistent/bb.toml"]), 1);
+        assert_eq!(c(&["--config", "/nonexistent/bb.toml"]), 1);
+        assert_eq!(c(&["--list"]), 0);
+        assert_eq!(fail("x"), 1);
     }
 }
