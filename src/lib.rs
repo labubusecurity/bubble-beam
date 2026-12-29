@@ -1,5 +1,4 @@
-//! Bubble Beam: forwards a real evdev controller to a virtual uinput device
-//! that never carries the real device's identity.
+//! Bubble Beam: forwards a real evdev controller to an identity-free virtual device.
 
 use evdev::{
     uinput::VirtualDevice, AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, Device, EventType,
@@ -29,11 +28,8 @@ pub enum Action {
 /// Parsed command-line arguments.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Args {
-    /// Selected action.
     pub action: Action,
-    /// Optional config file path.
     pub config: Option<PathBuf>,
-    /// Whether to grab the real device (default true).
     pub grab: bool,
 }
 
@@ -64,11 +60,8 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<Args, Strin
 /// One device to match: VID/PID plus an optional serial (device uniq).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceEntry {
-    /// USB vendor id.
     pub vid: u16,
-    /// USB product id.
     pub pid: u16,
-    /// Optional serial that must equal the device uniq.
     pub serial: Option<String>,
 }
 
@@ -138,17 +131,11 @@ pub fn entries_for(args: &Args) -> Result<Vec<DeviceEntry>, String> {
 /// Pure description of one enumerated device, used for matching/selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateInfo {
-    /// Device name.
     pub name: String,
-    /// USB vendor id.
     pub vid: u16,
-    /// USB product id.
     pub pid: u16,
-    /// Device uniq, if any. Never printed by `--list`.
     pub uniq: Option<String>,
-    /// Event node path.
     pub path: PathBuf,
-    /// True when supported keys include gamepad buttons and absolute axes exist.
     pub is_main: bool,
 }
 
@@ -246,17 +233,11 @@ pub fn pump(src: &mut dyn Source, sink: &mut dyn Sink) -> io::Result<()> {
 /// Capability descriptor cloned from a source device (identity excluded).
 #[derive(Debug, Default)]
 pub struct CapsDesc {
-    /// Supported key codes.
     pub keys: Vec<KeyCode>,
-    /// Absolute axes with their abs info.
     pub abs: Vec<(AbsoluteAxisCode, AbsInfo)>,
-    /// Supported relative axes.
     pub rel: Vec<RelativeAxisCode>,
-    /// Supported switches.
     pub sw: Vec<SwitchCode>,
-    /// Supported misc codes.
     pub msc: Vec<MiscCode>,
-    /// Device properties.
     pub props: Vec<PropType>,
 }
 
