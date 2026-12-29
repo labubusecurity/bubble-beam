@@ -1,0 +1,9 @@
+# vid/pid are hex strings. serial is optional; when set it must match uniq.
+[[device]]
+vid = "054c"
+pid = "05c4"
+
+[[device]]
+vid = "054c"
+pid = "09cc"
+serial = "00:00:00:00:00:00"
