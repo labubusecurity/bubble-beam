@@ -2,8 +2,8 @@
 //! that never carries the real device's identity.
 
 use evdev::{
-    uinput::VirtualDevice, AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, Device, EventType,
-    InputEvent, InputId, KeyCode, MiscCode, PropType, RelativeAxisCode, SwitchCode, UinputAbsSetup,
+    AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, EventType, InputEvent, InputId, KeyCode,
+    MiscCode, PropType, RelativeAxisCode, SwitchCode, UinputAbsSetup,
 };
 use serde::Deserialize;
 use std::{io, path::PathBuf};
@@ -197,6 +197,79 @@ pub fn format_candidate(c: &CandidateInfo) -> String {
     )
 }
 
+/// Drops force-feedback events (not forwarded in v1) and synchronization
+/// events (the virtual device appends SYN_REPORT itself on emit).
+pub fn filter_events(events: &[InputEvent]) -> Vec<InputEvent> {
+    events
+        .iter()
+        .copied()
+        .filter(|e| {
+            e.event_type() != EventType::FORCEFEEDBACK
+                && e.event_type() != EventType::SYNCHRONIZATION
+        })
+        .collect()
+}
+
+/// A source of input event batches.
+pub trait Source {
+    /// Returns the next batch of events. An error or an empty batch ends the pump.
+    fn next_batch(&mut self) -> io::Result<Vec<InputEvent>>;
+}
+
+/// A sink for input event batches.
+pub trait Sink {
+    /// Emits one batch of events.
+    fn emit(&mut self, events: &[InputEvent]) -> io::Result<()>;
+}
+
+/// Forwards filtered batches from source to sink. Any source read error (for
+/// example a disconnect) ends the pump with `Ok` and is logged; sink errors
+/// are propagated.
+pub fn pump(src: &mut dyn Source, sink: &mut dyn Sink) -> io::Result<()> {
+    loop {
+        match src.next_batch() {
+            Ok(batch) if batch.is_empty() => return Ok(()),
+            Ok(batch) => {
+                let kept = filter_events(&batch);
+                if !kept.is_empty() {
+                    sink.emit(&kept)?;
+                }
+            }
+            Err(e) => {
+                eprintln!("source ended: {e}");
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Capability descriptor cloned from a source device (identity excluded).
+#[derive(Debug, Default)]
+pub struct CapsDesc {
+    /// Supported key codes.
+    pub keys: Vec<KeyCode>,
+    /// Absolute axes with their abs info.
+    pub abs: Vec<(AbsoluteAxisCode, AbsInfo)>,
+    /// Supported relative axes.
+    pub rel: Vec<RelativeAxisCode>,
+    /// Supported switches.
+    pub sw: Vec<SwitchCode>,
+    /// Supported misc codes.
+    pub msc: Vec<MiscCode>,
+    /// Device properties.
+    pub props: Vec<PropType>,
+}
+
+/// Converts one absolute-axis descriptor into a uinput setup value.
+pub fn abs_setup_of(axis: &(AbsoluteAxisCode, AbsInfo)) -> UinputAbsSetup {
+    UinputAbsSetup::new(axis.0, axis.1)
+}
+
+/// The virtual device identity: vendor/product/version 0 on the virtual bus.
+pub fn virtual_id() -> InputId {
+    InputId::new(BusType::BUS_VIRTUAL, 0, 0, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,5 +358,76 @@ mod tests {
         .is_err());
         assert!(select_index(&[], &default_entries()).is_err());
         assert!(select_index(&[cand("a", Some("x"), true)], &[serial_entry]).is_err());
+    }
+
+    struct FakeSource(VecDeque<io::Result<Vec<InputEvent>>>);
+    impl Source for FakeSource {
+        fn next_batch(&mut self) -> io::Result<Vec<InputEvent>> {
+            self.0.pop_front().unwrap_or_else(|| Ok(vec![]))
+        }
+    }
+    #[derive(Default)]
+    struct FakeSink {
+        got: Vec<InputEvent>,
+        fail: bool,
+    }
+    impl Sink for FakeSink {
+        fn emit(&mut self, events: &[InputEvent]) -> io::Result<()> {
+            if self.fail {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "sink gone"));
+            }
+            self.got.extend_from_slice(events);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn filter_and_pump() {
+        let key = *KeyEvent::new(KeyCode::BTN_SOUTH, 1);
+        let syn = *SynchronizationEvent::new(SynchronizationCode::SYN_REPORT, 0);
+        let ff = *FFEvent::new(FFEffectCode::FF_RUMBLE, 1);
+        assert_eq!(filter_events(&[key, syn, ff]), vec![key]);
+        let mut src = FakeSource(VecDeque::from(vec![
+            Ok(vec![key, syn, ff]),
+            Ok(vec![syn]),
+            Err(io::Error::new(io::ErrorKind::NotFound, "removed")),
+        ]));
+        let mut sink = FakeSink::default();
+        assert!(pump(&mut src, &mut sink).is_ok());
+        assert_eq!(sink.got, vec![key]);
+        let mut empty = FakeSource(VecDeque::from(vec![Ok(vec![])]));
+        assert!(pump(&mut empty, &mut FakeSink::default()).is_ok());
+        let mut src2 = FakeSource(VecDeque::from(vec![Ok(vec![key])]));
+        assert!(pump(
+            &mut src2,
+            &mut FakeSink {
+                fail: true,
+                ..Default::default()
+            }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn caps_and_format() {
+        let info = AbsInfo::new(7, -10, 10, 1, 2, 3);
+        let setup = abs_setup_of(&(AbsoluteAxisCode::ABS_X, info));
+        assert_eq!(setup.code(), AbsoluteAxisCode::ABS_X.0);
+        assert_eq!(
+            (
+                setup.absinfo().value(),
+                setup.absinfo().minimum(),
+                setup.absinfo().maximum(),
+                setup.absinfo().fuzz(),
+                setup.absinfo().flat(),
+                setup.absinfo().resolution()
+            ),
+            (7, -10, 10, 1, 2, 3)
+        );
+        assert_eq!((virtual_id().vendor(), virtual_id().product()), (0, 0));
+        assert_eq!(VIRTUAL_NAME, "Bubble Beam Virtual Controller");
+        let text = format_candidate(&cand("Wireless Controller", Some("secret-serial"), true));
+        assert!(text.contains("054c:09cc") && !text.contains("secret-serial"));
+        assert_eq!(CapsDesc::default().abs.len(), 0);
     }
 }
