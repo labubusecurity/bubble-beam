@@ -1,1 +1,289 @@
-//! Bubble Beam library.
+//! Bubble Beam: forwards a real evdev controller to a virtual uinput device
+//! that never carries the real device's identity.
+
+use evdev::{
+    uinput::VirtualDevice, AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, Device, EventType,
+    InputEvent, InputId, KeyCode, MiscCode, PropType, RelativeAxisCode, SwitchCode, UinputAbsSetup,
+};
+use serde::Deserialize;
+use std::{io, path::PathBuf};
+
+/// Exact name of the virtual device.
+pub const VIRTUAL_NAME: &str = "Bubble Beam Virtual Controller";
+/// Usage text printed for `--help` and on argument errors.
+pub const USAGE: &str = "Usage: bubblebeam [--config PATH] [--no-grab]\n       bubblebeam --list [--config PATH]\n       bubblebeam --help | --version\n\nDefault: grab the matched controller and forward its events to a\nvirtual device named \"Bubble Beam Virtual Controller\" (vendor/product 0).\n--no-grab  forward without grabbing the real device\n--list     print candidate controllers (name, vid:pid, path; no serials)";
+
+/// What the program should do.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Run the forwarding proxy.
+    Run,
+    /// List candidate controllers.
+    List,
+    /// Print usage.
+    Help,
+    /// Print the version.
+    Version,
+}
+
+/// Parsed command-line arguments.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Args {
+    /// Selected action.
+    pub action: Action,
+    /// Optional config file path.
+    pub config: Option<PathBuf>,
+    /// Whether to grab the real device (default true).
+    pub grab: bool,
+}
+
+/// Parses arguments (without the program name). Unknown flags are an error.
+pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<Args, String> {
+    let mut a = Args {
+        action: Action::Run,
+        config: None,
+        grab: true,
+    };
+    let mut it = argv.into_iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--help" => a.action = Action::Help,
+            "--version" => a.action = Action::Version,
+            "--list" => a.action = Action::List,
+            "--no-grab" => a.grab = false,
+            "--config" => a.config = Some(PathBuf::from(it.next().ok_or("--config needs a path")?)),
+            _ if arg.starts_with("--config=") => {
+                a.config = Some(PathBuf::from(arg.trim_start_matches("--config=")))
+            }
+            _ => return Err(format!("unknown argument: {arg}")),
+        }
+    }
+    Ok(a)
+}
+
+/// One device to match: VID/PID plus an optional serial (device uniq).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceEntry {
+    /// USB vendor id.
+    pub vid: u16,
+    /// USB product id.
+    pub pid: u16,
+    /// Optional serial that must equal the device uniq.
+    pub serial: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawConfig {
+    device: Vec<RawEntry>,
+}
+#[derive(Deserialize)]
+struct RawEntry {
+    vid: String,
+    pid: String,
+    serial: Option<String>,
+}
+
+/// Parses a hex string such as `"054c"` or `"0x054c"` into a `u16`.
+pub fn parse_hex(s: &str) -> Result<u16, String> {
+    u16::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16)
+        .map_err(|e| format!("bad hex value {s:?}: {e}"))
+}
+
+/// Parses config TOML text. `vid`/`pid` are hex strings; `serial` is optional.
+pub fn parse_config_str(text: &str) -> Result<Vec<DeviceEntry>, String> {
+    let raw: RawConfig = toml::from_str(text).map_err(|e| format!("invalid config: {e}"))?;
+    raw.device
+        .into_iter()
+        .map(|d| {
+            Ok(DeviceEntry {
+                vid: parse_hex(&d.vid)?,
+                pid: parse_hex(&d.pid)?,
+                serial: d.serial,
+            })
+        })
+        .collect()
+}
+
+/// Loads and parses a config file from disk.
+pub fn load_config(path: &std::path::Path) -> Result<Vec<DeviceEntry>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read config {}: {e}", path.display()))?;
+    parse_config_str(&text)
+}
+
+/// Built-in defaults used without a config: DualShock 4 v1 and v2, no serial.
+pub fn default_entries() -> Vec<DeviceEntry> {
+    vec![
+        DeviceEntry {
+            vid: 0x054c,
+            pid: 0x05c4,
+            serial: None,
+        },
+        DeviceEntry {
+            vid: 0x054c,
+            pid: 0x09cc,
+            serial: None,
+        },
+    ]
+}
+
+/// Resolves the entries for a run: config file when given, else defaults.
+pub fn entries_for(args: &Args) -> Result<Vec<DeviceEntry>, String> {
+    match &args.config {
+        Some(p) => load_config(p),
+        None => Ok(default_entries()),
+    }
+}
+
+/// Pure description of one enumerated device, used for matching/selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateInfo {
+    /// Device name.
+    pub name: String,
+    /// USB vendor id.
+    pub vid: u16,
+    /// USB product id.
+    pub pid: u16,
+    /// Device uniq, if any. Never printed by `--list`.
+    pub uniq: Option<String>,
+    /// Event node path.
+    pub path: PathBuf,
+    /// True when supported keys include gamepad buttons and absolute axes exist.
+    pub is_main: bool,
+}
+
+/// Returns true when a device looks like a main gamepad node: it has a
+/// gamepad button (BTN_SOUTH) and at least one absolute axis.
+pub fn compute_is_main(has_btn_south: bool, has_abs: bool) -> bool {
+    has_btn_south && has_abs
+}
+
+/// Returns true when the candidate matches the entry on VID/PID and, when a
+/// serial is set, on uniq.
+pub fn matches_entry(c: &CandidateInfo, e: &DeviceEntry) -> bool {
+    c.vid == e.vid && c.pid == e.pid && e.serial.as_ref().is_none_or(|s| c.uniq.as_ref() == Some(s))
+}
+
+/// Selects exactly one candidate index. Main gamepad nodes are preferred so
+/// extra touchpad/motion nodes of the same pad do not count as ambiguous.
+/// Fails closed: zero matches or more than one remaining candidate is an error.
+pub fn select_index(cands: &[CandidateInfo], entries: &[DeviceEntry]) -> Result<usize, String> {
+    let matched: Vec<usize> = (0..cands.len())
+        .filter(|&i| entries.iter().any(|e| matches_entry(&cands[i], e)))
+        .collect();
+    let mains: Vec<usize> = matched
+        .iter()
+        .copied()
+        .filter(|&i| cands[i].is_main)
+        .collect();
+    let pool = if mains.is_empty() { &matched } else { &mains };
+    match pool.len() {
+        1 => Ok(pool[0]),
+        0 => Err("no matching controller found".into()),
+        n => Err(format!(
+            "ambiguous: {n} matching controllers; refusing to guess"
+        )),
+    }
+}
+
+/// Formats a candidate for `--list`. Serials are never included.
+pub fn format_candidate(c: &CandidateInfo) -> String {
+    format!(
+        "{} {:04x}:{:04x} {}",
+        c.name,
+        c.vid,
+        c.pid,
+        c.path.display()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evdev::{FFEffectCode, FFEvent, KeyEvent, SynchronizationCode, SynchronizationEvent};
+    use std::collections::VecDeque;
+
+    fn cand(name: &str, uniq: Option<&str>, is_main: bool) -> CandidateInfo {
+        CandidateInfo {
+            name: name.into(),
+            vid: 0x054c,
+            pid: 0x09cc,
+            uniq: uniq.map(str::to_string),
+            path: PathBuf::from("/dev/input/event0"),
+            is_main,
+        }
+    }
+
+    #[test]
+    fn config_and_selection() {
+        let e = parse_config_str(
+            "[[device]]\nvid=\"054c\"\npid=\"09cc\"\n[[device]]\nvid=\"0x054c\"\npid=\"05c4\"\nserial=\"00:00:00:00:00:00\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            e[0],
+            DeviceEntry {
+                vid: 0x054c,
+                pid: 0x09cc,
+                serial: None
+            }
+        );
+        assert_eq!(e[1].serial.as_deref(), Some("00:00:00:00:00:00"));
+        assert!(parse_config_str("not = [toml").is_err());
+        assert!(parse_config_str("[[device]]\nvid=\"zz\"\npid=\"09cc\"\n").is_err());
+        assert_eq!(default_entries().len(), 2);
+        assert!(load_config(std::path::Path::new("/nonexistent/bb.toml")).is_err());
+        let tmp = std::env::temp_dir().join("bubblebeam-test-config.toml");
+        std::fs::write(&tmp, "[[device]]\nvid=\"054c\"\npid=\"09cc\"\n").unwrap();
+        assert_eq!(load_config(&tmp).unwrap().len(), 1);
+        std::fs::remove_file(&tmp).unwrap();
+        let plain = Args {
+            action: Action::Run,
+            config: None,
+            grab: true,
+        };
+        assert_eq!(entries_for(&plain).unwrap(), default_entries());
+        let bad = Args {
+            config: Some(PathBuf::from("/nonexistent/bb.toml")),
+            ..Args {
+                action: Action::Run,
+                config: None,
+                grab: true,
+            }
+        };
+        assert!(entries_for(&bad).is_err());
+        assert!(
+            compute_is_main(true, true)
+                && !compute_is_main(true, false)
+                && !compute_is_main(false, true)
+        );
+        let serial_entry = DeviceEntry {
+            vid: 0x054c,
+            pid: 0x09cc,
+            serial: Some("s1".into()),
+        };
+        assert!(matches_entry(&cand("a", Some("s1"), true), &serial_entry));
+        assert!(!matches_entry(&cand("a", Some("s2"), true), &serial_entry));
+        assert!(!matches_entry(&cand("a", None, true), &serial_entry));
+        let nodes = vec![
+            cand("touchpad", Some("s1"), false),
+            cand("main", Some("s1"), true),
+            cand("motion", Some("s1"), false),
+        ];
+        assert_eq!(
+            select_index(&nodes, std::slice::from_ref(&serial_entry)).unwrap(),
+            1
+        );
+        assert_eq!(
+            select_index(&[cand("only", None, false)], &default_entries()).unwrap(),
+            0
+        );
+        assert!(select_index(
+            &[cand("a", None, true), cand("b", None, true)],
+            &default_entries()
+        )
+        .is_err());
+        assert!(select_index(&[], &default_entries()).is_err());
+        assert!(select_index(&[cand("a", Some("x"), true)], &[serial_entry]).is_err());
+    }
+}
