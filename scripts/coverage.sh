@@ -71,6 +71,25 @@ sleep 1
 LLVM_PROFILE_FILE="$PWD/$COV/grab-%p.profraw" "$BIN" "${CFG[@]}" 2>/dev/null || true
 wait 2>/dev/null || true
 
+# Synthetic-device run: a uinput pad reporting the capability classes the
+# real pad lacks (relative axes, switches, misc, input properties), so the
+# matching build_virtual branches execute. Placeholder identity 1234:5678.
+cargo build --quiet --example synth_pad
+printf '[[device]]\nvid = "1234"\npid = "5678"\n' > "$COV/synth.toml"
+env -u LLVM_PROFILE_FILE target/debug/examples/synth_pad > "$COV/synth.log" 2>&1 &
+SYNTH=$!
+for _ in $(seq 1 50); do "$BIN" --config "$COV/synth.toml" --list 2>/dev/null | grep -q . && break; sleep 0.2; done
+LLVM_PROFILE_FILE="$PWD/$COV/synth-%p.profraw" "$BIN" --config "$COV/synth.toml" > "$COV/synth-proxy.log" 2>&1 &
+SPID=$!
+for _ in $(seq 1 30); do grep -q forwarding "$COV/synth-proxy.log" && break; sleep 0.2; done
+sleep 3
+flush "$SPID"
+kill -TERM "$SPID" 2>/dev/null || true
+wait "$SPID" 2>/dev/null || true
+kill -TERM "$SYNTH" 2>/dev/null || true
+wait "$SYNTH" 2>/dev/null || true
+rm -f default.profraw
+
 "$TOOLS/llvm-profdata" merge -sparse "$COV"/*.profraw -o "$COV/merged.profdata"
 "$TOOLS/llvm-cov" report -instr-profile="$COV/merged.profdata" \
     -object "$TESTBIN" -object "$BIN" | grep -E 'apps/bubble-beam/src/(lib|main)\.rs'
